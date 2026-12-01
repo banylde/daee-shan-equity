@@ -11,17 +11,45 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # 90 分钟只是整段作业的上限。每个 HTTP 请求另有 20 秒墙钟超时、最多 3 次，
+    # 财务阶段 25 分钟、K 线阶段 20 分钟到点就写结果。根因不是把超时加长。
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: 行情+打分
-        run: cd scripts && python screen.py && python fetch_fin.py && python build.py --select && python validity.py
-      - name: 提交
+      - name: 筛选与财务
+        id: fin
+        run: |
+          set +e
+          cd scripts
+          python screen.py
+          echo "screen=$?" >> "$GITHUB_OUTPUT"
+          python fetch_fin.py
+          echo "fin=$?" >> "$GITHUB_OUTPUT"
+          exit 0
+      - name: 提交财务
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/snapshots data/validity.json data/candidates.json data/pool.json data/fin.json data/latest.json data/official.json data/history.json
+          git add data/fin.json data/candidates.json
+          if git diff --cached --quiet; then echo "财务无变化"; exit 0; fi
+          msg="data: $(TZ=Asia/Shanghai date '+%F %H:%M') 财务"
+          if ! python -c 'import json,sys; d=json.load(open("data/fin.json",encoding="utf-8")); sys.exit(0 if not d.get("fin_stale") else 1)'; then
+            msg="$msg（未完整更新）"
+          fi
+          git commit -m "$msg" && git push
+      - name: 财务未完成则失败
+        if: steps.fin.outputs.screen != '0' || steps.fin.outputs.fin != '0'
+        run: |
+          echo "screen=${{ steps.fin.outputs.screen }} fin=${{ steps.fin.outputs.fin }}：已把过期或失败原因写入 data/fin.json，不用旧日期冒充今天"
+          exit 1
+      - name: 打分与有效性
+        run: cd scripts && python build.py --select && python validity.py
+      - name: 提交打分
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/snapshots data/validity.json data/pool.json data/latest.json data/official.json data/history.json data/research_watch.json
           if git diff --cached --quiet; then echo "无变化"; else git commit -m "data: $(TZ=Asia/Shanghai date '+%F %H:%M') 财务" && git push; fi

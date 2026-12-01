@@ -71,6 +71,7 @@ footer .first{color:var(--sec)}
 <div class="tagline">红利为基 · 质量为核 · 估值为尺｜先排雷、再评质、后估值</div>
 <div id="meta">加载中…</div></div></header>
 <div id="stale" class="card warnbar stalebar" hidden></div>
+<div id="fin-stale" class="card warnbar stalebar" hidden></div>
 <div class="card warnbar">八维权重、档位分界、初筛与分层门槛均为<b>默认参数，待鹅哥确认</b>（集中在仓库 config.json）。</div>
 <div class="card warnbar">纸面成交：信号在信号日收盘后计算，按<b>下一交易日开盘价</b>成交（T+1 open）。本看板不模拟涨跌停无法成交。</div>
 <div class="card" id="port"></div>
@@ -122,7 +123,13 @@ const rows=items.map(it=>{
   return `<tr><td>${it.name} ${it.code}<br><span class="mute">${[it.ind,it.ind2].filter(Boolean).join(" / ")}</span></td><td><b>${it.status}</b><br><span class="mute">${it.status_detail||""}</span></td><td>${qt}</td><td>${gates}</td><td>${risks||"—"}</td></tr>`;
 }).join("");
 const empty=w.empty_note||"暂无研究观察记录。";
-document.getElementById("research-watch").innerHTML=`<h3>${w.title||"研究观察（未入正式股票池）"}</h3><p class="mute">${w.note||""} 更新于 ${w.updated_at}（北京时间）。</p>`+(items.length?`<div class="wrap"><table class="pt"><thead><tr><th>名称</th><th>状态</th><th>行情（已标注时点）</th><th>正式准入核对</th><th>有出处风险</th></tr></thead><tbody>${rows}</tbody></table></div>`:`<p class="mute">${empty}</p>`);
+const moved=(w.transferred||[]).map(it=>{
+  const q=it.quote||{};
+  const qt=q.price?`收盘${q.price}元，市值${q.mcap_cny_yi==null?"—":q.mcap_cny_yi}亿元，PE ${q.pe_ttm==null?"—":q.pe_ttm}，PB ${q.pb_mrq==null?"—":q.pb_mrq}（${q.asof||"—"}；${q.fetched_at||"—"}取数）`:"行情沿用上次，本次未取到";
+  const verdict=[it.label||"授权入池，股息仍未达标", it.yield_gate?`股息${it.yield_gate}`:"", it.in_official?"已入五绝":"不因此进入五绝"].filter(Boolean).join("；");
+  return `<tr><td>${it.name||""} ${it.code}</td><td><b>${it.status||""}</b><br><span class="mute">${verdict}</span></td><td>${qt}${q.refresh_error?`<br><span class="mute">${q.refresh_error}</span>`:""}</td></tr>`;
+}).join("");
+document.getElementById("research-watch").innerHTML=`<h3>${w.title||"研究观察（未入正式股票池）"}</h3><p class="mute">${w.note||""} 记录更新于 ${w.updated_at||"—"}（北京时间）${w.quote_updated_at?"；行情刷新于 "+w.quote_updated_at:""}。</p>`+(items.length?`<div class="wrap"><table class="pt"><thead><tr><th>名称</th><th>状态</th><th>行情（已标注时点）</th><th>正式准入核对</th><th>有出处风险</th></tr></thead><tbody>${rows}</tbody></table></div>`:`<p class="mute">${empty}</p>`)+(moved?`<p class="mute">已转入正式股票池的档案仍留在这里。每日行情任务只刷新价、市值、PE/PB 和时点，股息未通过、授权入池但不入五绝这些结论不随报价放宽。</p><div class="wrap"><table class="pt"><thead><tr><th>名称</th><th>结论（不随报价改写）</th><th>行情</th></tr></thead><tbody>${moved}</tbody></table></div>`:"");
 }).catch(()=>{const e=document.getElementById("research-watch");if(e)e.innerHTML=`<h3>研究观察（未入正式股票池）</h3><p class="mute">观察名单暂未能加载，不把加载失败当成已入池或已排除。</p>`;});
 fetch("data/pool.json",{cache:"no-store"}).then(r=>r.json()).then(p=>{
 const xs=p.exceptions||[];
@@ -140,8 +147,10 @@ document.getElementById("hist").innerHTML=`<h3>调仓记录</h3><p class="mute">
 }).catch(()=>{const e=document.getElementById("hist");if(e)e.innerHTML=`<h3>调仓记录</h3><p class="mute">调仓记录加载失败。</p>`});
 fetch("data/validity.json",{cache:"no-store"}).then(r=>r.json()).then(v=>{const go=()=>{const e=document.getElementById("valid");if(!e)return setTimeout(go,300);e.innerHTML=`<p><b>9 有效性检验（仅展示，不参与打分；${v.updated_at}）</b>：已记录快照${v.snapshots}个。${v.tests.length?v.tests.map(t=>`自${t.from}起${t.days}天（${t.n}只）：rank IC ${t.rank_ic}，按总分五分组价格收益（高→低）${t.quintile_ret_pct.join("% / ")}%`).join("；"):v.note}。股息削减率：${v.cut_rate.def} ${v.cut_rate.cut}/${v.cut_rate.n}＝${v.cut_rate.pct}%；近3年削减≥2次（禁入五绝）${v.cut_block_n}只。</p>`};go()}).catch(()=>{});
 fetch("data/latest.json",{cache:"no-store"}).then(r=>r.json()).then(d=>{D=d;const C=d.config;
-document.getElementById("meta").textContent=`行情日期 ${d.data_date} · 更新于 ${d.updated_at}（北京时间） · 财务数据更新于 ${d.fin_updated_at} · 10年国债 ${d.cn10y.yield}%（${d.cn10y.date}） · 股票池 ${d.rows.length} 只 · 数据源 腾讯行情/东方财富数据中心${d.ashare_trade_date?" · 最近A股交易日 "+d.ashare_trade_date:""}`;
+document.getElementById("meta").textContent=`行情日期 ${d.data_date} · 更新于 ${d.updated_at}（北京时间） · 财务数据更新于 ${d.fin_updated_at||"—"} · 10年国债 ${d.cn10y.yield}%（${d.cn10y.date}） · 股票池 ${d.rows.length} 只 · 数据源 腾讯行情/东方财富数据中心${d.ashare_trade_date?" · 最近A股交易日 "+d.ashare_trade_date:""}`;
 const sb=document.getElementById("stale");if(d.data_stale){sb.hidden=false;sb.innerHTML=`<b>数据过期</b> ${d.data_stale_reason||""}。下面的数字不是最新A股交易日的收盘，没有用空值冒充新行情。`;}
+const finOld=s=>{if(!s)return false;const t=Date.parse(String(s).replace(" ","T")+"+08:00");return !isNaN(t)&&(Date.now()-t)>8*86400000;};
+const fb=document.getElementById("fin-stale");if(d.fin_stale||finOld(d.fin_updated_at)){fb.hidden=false;fb.innerHTML=`<b>财务数据过期</b> ${d.fin_stale_reason||"财务更新日期仍停在 "+(d.fin_updated_at||"—")+"，10年国债 "+((d.cn10y&&d.cn10y.date)||"—")+"。"}没有把旧财报改写成新的日期。`;}
 const P=d.portfolio;document.getElementById("port").innerHTML=`<h3>「${P.name}」组合（<b>第二阶段</b>：从池内选，要求无红线、过初筛、通过<b>流动性门槛</b>（20日均成交额≥${C.liquidity_gate.min_turnover_cny/1e8}亿元/港股≥${C.liquidity_gate.min_turnover_hkd/1e8}亿港元、总市值≥${C.liquidity_gate.min_mcap_cny/1e8}亿元、${C.liquidity_gate.exclude_bj?"排除北交所":""}；成交额取不到只标「数据缺失」、不因此移出）、近3年股息削减<${C.dividend_cut.min_cuts}次；按<b>估值层A>B>不确定>C、再按估值维度分（0–100）</b>排序取前${C.portfolio.n}只（港股估值历史<${C.hk_val_history.min_points}点或<${C.hk_val_history.min_years}年记“不确定”，排在完整历史的A/B之后），每个申万一级行业1只，<b>大消费</b>（${C.portfolio.consumer_group.join("/")}）最多${C.portfolio.consumer_max}只、超出由下一名非消费股替补，银行≤${C.portfolio.max_banks}只且权重封顶${C.portfolio.bank_weight_cap}%，其余等权；A/B层不足${C.portfolio.n}只时才用C层${(P.blocked||[]).length?"；本期排在前面但未入选："+P.blocked.slice(0,15).join("、"):""}${(P.industry_skipped||[]).length?"；因同行业/银行上限跳过："+P.industry_skipped.slice(0,15).join("、"):""}）</h3>
 <p class="mute"><b>正式名单（每周调仓）</b>：调仓日 ${P.official.rebalance_date||"—"}（${C.rebalance.basis}），下次调仓 ${P.official.next_rebalance||"—"}；两次调仓之间冻结。<b>${C.rebalance.buffer}分缓冲</b>：挑战者选股分（估值层基数A300/B200/不确定100/C0＋估值分）须高出被替换者>${C.rebalance.buffer}分才替换；红线、流动性、股息削减禁入、行业/大消费/银行上限等硬规则优先于缓冲。本期变动：${(P.official.changes||[]).join("；")||"无"}</p><div class="wrap"><table class="pt"><thead><tr><th>名称</th><th>权重</th><th>总分</th><th>估值层</th><th>入选理由</th><th>主要风险</th></tr></thead><tbody>${P.items.map(i=>`<tr><td>${i.name} ${i.code}<br><span class="mute">${i.ind}</span></td><td>${i.weight}%</td><td>${i.total}</td><td>${i.vtier}</td><td>${i.reason}</td><td>${i.risk.join("；")}</td></tr>`).join("")}</tbody></table></div>
 <div class="alloc" aria-label="行业分布">${Object.entries(P.industry).map(([k,v],i)=>`<span style="flex:${v};background:var(--acc);opacity:${[1,.6,.35,.2,.12][i]||.12}" title="${k} ${v}%"></span>`).join("")}</div>
@@ -166,6 +175,6 @@ document.getElementById("method").innerHTML=`<h3 style="color:var(--fg)">方法�
 <div id="valid"></div>
 <p><b>8 银行上限</b>：银行不超过全池10%（池${C.screen.pool_size}只，最多${C.screen.bank_pool_cap}只），按总分保留。本期剔除：${d.bank_dropped.join("、")||"无"}。</p>
 <p><b>缺失数据项</b>：审计意见、大股东资金占用、立案调查（无免费接口，未核查）；港股股权质押比例；港股银行不良率/拨备覆盖率/核心一级资本充足率、港股保险偿付能力（东方财富港股F10未提供）；保险内含价值（部分缺失）；港股扣非ROE（以平均ROE代替）。个股缺失项在表中显示“缺失”。${d.missing_quotes.length?"行情缺失（可能已退市/私有化，已移出）："+d.missing_quotes.join("、")+"。":""}${d.fin_failed.length?"财务抓取失败："+d.fin_failed.join("、"):""}</p>
-<p><b>已知局限</b>：未做回测（回测需纳入退市股并只用当时已披露数据，本期未做）；A股3年累计分红用每股分红×当前总股本近似；港股PE/PB分位为季度采样、样本少；股票池按当期数据自动筛选，有幸存者偏差；周期股按申万一级（煤炭/石化/有色/钢铁/基础化工/建材/房地产）及航运二级自动标记；数据来自免费接口，可能延迟或口径不一；研究观察名单的行情与核验时点写在名单本身，日常自动任务不刷新该名单。已转入正式池的授权例外不在此列，由日度打分和周六财务任务更新行情，本次不另扩 Actions。</p>`;render()})
+<p><b>已知局限</b>：未做回测（回测需纳入退市股并只用当时已披露数据，本期未做）；A股3年累计分红用每股分红×当前总股本近似；港股PE/PB分位为季度采样、样本少；股票池按当期数据自动筛选，有幸存者偏差；周期股按申万一级（煤炭/石化/有色/钢铁/基础化工/建材/房地产）及航运二级自动标记；数据来自免费接口，可能延迟或口径不一。研究观察名单的准入结论不由每日任务重算；每日行情任务只刷新名单上的价、市值、PE/PB、asof 和取数时间（腾讯行情主源，失败再用东方财富）。已转入正式池的授权例外仍不因此进入五绝。财务抓取若只拿到一部分，页面标明过期原因，不用旧财报日期冒充今天。</p>`;render()})
 .catch(e=>document.getElementById("meta").textContent="数据加载失败："+e)
 </script></body></html>

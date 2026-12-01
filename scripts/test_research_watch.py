@@ -88,10 +88,10 @@ if len(non_exc) != 100 or len(set(non_exc)) != 100:
 if "301717" in codes_cand:
     fail("未过股息门槛的 301717 被写进自动候选 candidates")
 
-expect_off = ["603605", "06862", "03998", "601528", "300750"]
+expect_off = ["603605", "06862", "601528", "03998", "300750"]
 if codes_off != expect_off:
     fail(f"五绝正式名单被改动: {codes_off}")
-if official.get("rebalance_date") != "2026-11-20" or official.get("next_rebalance") != "2026-11-27":
+if official.get("rebalance_date") != "2026-11-27" or official.get("next_rebalance") != "2026-12-04":
     fail(f"五绝调仓日期被改动: {official.get('rebalance_date')} {official.get('next_rebalance')}")
 if any(x.get("code") == "301717" for x in official.get("items") or []):
     fail("301717 被写入五绝持仓明细")
@@ -128,10 +128,14 @@ if "不设此门槛" not in g["ipo_years"]["result"] and "不设" not in g["ipo_
     fail("不得把上市年限未满写成新的排除阈值")
 
 q = it["quote"]
-if q.get("asof") != "2026-11-24":
-    fail(f"行情时点标注错误: {q.get('asof')}")
-if q.get("mcap_cny_yi") != 252.35 or q.get("price") != 247.78:
-    fail(f"交叉后的收盘价/市值与取数不符: {q}")
+if not isinstance(q.get("price"), (int, float)) or q["price"] <= 0:
+    fail(f"行情价格无效: {q}")
+if not isinstance(q.get("asof"), str) or len(q["asof"]) < 10:
+    fail(f"行情时点缺失: {q.get('asof')}")
+if q.get("mcap_cny_yi") != g["mcap_ceiling"].get("value_yi"):
+    fail(f"市值门控数字与报价不一致: {q.get('mcap_cny_yi')} {g['mcap_ceiling'].get('value_yi')}")
+if g["ipo_years"].get("asof") != "2026-11-24":
+    fail("上市年限对照日被行情刷新改掉了")
 if not q.get("sources"):
     fail("行情缺少来源")
 
@@ -182,8 +186,12 @@ if "assemble_pool" not in src_build or "official_exception_block" not in src_bui
 if "annotate_pool_exceptions" not in text("scripts/fetch_fin.py"):
     fail("周度财务任务不会更新例外标的")
 weekly, daily = text(".github/workflows/weekly.yml"), text(".github/workflows/daily.yml")
-if "research_watch" in weekly or "research_watch" in daily:
-    fail("为观察区扩展了 Actions")
+if "data/research_watch.json" not in daily:
+    fail("每日行情任务没有提交观察名单报价")
+if "refresh_research_watch" not in text("scripts/build.py"):
+    fail("build.py 没有刷新观察名单报价")
+if "build.py --select" in daily:
+    fail("每日任务改成了会重选股票池的 --select")
 if "screen.py" not in weekly or "fetch_fin.py" not in weekly or "build.py --select" not in weekly:
     fail("周度筛选任务被改掉")
 
