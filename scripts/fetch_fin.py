@@ -2,7 +2,6 @@
 """每周：抓财务、分红、估值历史（东方财富数据中心），写 data/fin.json。只保存原始披露数字与简单派生，不做打分。
 自动候选之外，一并抓 config.manual_pool 里尚未自动通过的例外，供日度/周度打分使用。不把它们写回 candidates。"""
 import re, statistics as st
-from concurrent.futures import ThreadPoolExecutor
 from common import *
 
 def f(x):
@@ -104,7 +103,7 @@ def items(report, sec, date):
 def hk_val_hist(code, allq, k):
     if not k: return [], []
     try:
-        d = json.loads(get(f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=hk{code},day,,,1300,", tries=6))["data"]["hk" + code]
+        d = json.loads(get(f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=hk{code},day,,,1300,", tries=2))["data"]["hk" + code]
         kl = d.get("day") or d.get("qfqday") or []
     except Exception:
         return [], []
@@ -189,10 +188,71 @@ def fx_rates():
         out[s] = float(t.split("~")[3])
     return out
 
+def finalize_fin(old_doc, rows, fx, fx_err, bond, bond_err, now_str, timed_out):
+    """部分失败时保留已取到的数字，但不得把旧财务的更新日期写成今天。
+    返回 (payload, stale)。stale 为真时调用方必须以非零状态退出。"""
+    old_doc = old_doc or {}
+    old_stocks = old_doc.get("stocks") or {}
+    failed, stocks = [], {}
+    fresh_n = 0
+    for code, rec, err, fresh in rows:
+        if fresh and rec is not None:
+            rec = dict(rec)
+            rec.pop("stale", None)
+            rec.pop("stale_reason", None)
+            rec["fetched_at"] = now_str
+            stocks[code] = rec
+            fresh_n += 1
+            continue
+        failed.append(code)
+        kept = rec if rec is not None else old_stocks.get(code)
+        if kept is None:
+            continue
+        kept = dict(kept)
+        kept["stale"] = True
+        kept["stale_reason"] = err or "本次未取到，沿用上次财务"
+        stocks[code] = kept
+    all_fresh = bool(rows) and fresh_n == len(rows) and not timed_out and not failed
+    if fx_err or not fx:
+        fx = old_doc.get("fx")
+    if bond_err or not bond:
+        bond = old_doc.get("cn10y")
+    reasons = []
+    if timed_out:
+        reasons.append("财务抓取超过总时限，未完成的标的沿用上次披露，没有把旧日期写成今天")
+    if failed:
+        show = "、".join(failed[:12])
+        extra = f" 等{len(failed)}只" if len(failed) > 12 else ""
+        reasons.append(f"财务未更新：{show}{extra}")
+    if fx_err:
+        reasons.append("汇率未更新，沿用上次")
+    if bond_err:
+        reasons.append("10年国债收益率未更新，沿用上次日期")
+    # 只要有一块没取到，更新日期就停在上次完整成功，避免用旧财报冒充新日期。
+    complete = all_fresh and not fx_err and not bond_err and bool(fx) and bool(bond)
+    stale = not complete
+    payload = {
+        "updated_at": now_str if complete else old_doc.get("updated_at"),
+        "refresh_attempt_at": now_str,
+        "fin_stale": stale,
+        "fin_stale_reason": "；".join(reasons),
+        "fx": fx,
+        "cn10y": bond,
+        "failed": failed,
+        "stocks": stocks,
+    }
+    return payload, stale
+
 def main():
     cfg = load("config.json")
-    fx = fx_rates()
-    old = load("data/fin.json", {}).get("stocks", {})
+    old_doc = load("data/fin.json", {}) or {}
+    old = old_doc.get("stocks") or {}
+    fx, fx_err = old_doc.get("fx"), None
+    try:
+        fx = fx_rates()
+    except Exception as e:
+        fx_err = str(e)
+        print("汇率失败", e, file=sys.stderr)
     pool = list(load("data/candidates.json")["candidates"])
     seen = {p["code"] for p in pool}
     for rec in annotate_pool_exceptions(cfg, seen):
@@ -202,18 +262,51 @@ def main():
         seen.add(rec["code"])
     def one(p):
         code, mkt, name, typ = p["code"], p["mkt"], p["name"], p["type"]
+        token = http_deadline.set(time.monotonic() + 60)
         try:
-            return code, (hk_stock(code, typ, fx) if mkt == "hk" else a_stock(code, mkt, typ)), None
+            return code, (hk_stock(code, typ, fx) if mkt == "hk" else a_stock(code, mkt, typ)), None, True
         except Exception as e:
             print(f"{code} {name} 失败: {e}", file=sys.stderr)
-            return code, old.get(code), str(e)
-    with ThreadPoolExecutor(8) as ex:
-        res = list(ex.map(one, pool))
-    bond = em("RPTA_WEB_TREASURYYIELD", "", cols="SOLAR_DATE,EMM00166466", size=1, sort="SOLAR_DATE")
-    save("data/fin.json", {"updated_at": now_bj().strftime("%Y-%m-%d %H:%M"), "fx": fx,
-         "cn10y": {"date": bond[0]["SOLAR_DATE"][:10], "yield": bond[0]["EMM00166466"]} if bond else None,
-         "failed": [c for c, _, e in res if e], "stocks": {c: r for c, r, _ in res if r}})
-    print("ok", len(res), "failed", [c for c, _, e in res if e])
+            return code, old.get(code), str(e), False
+        finally:
+            http_deadline.reset(token)
+    seen_n = {"n": 0}
+    lock = threading.Lock()
+    def one_counted(p):
+        row = one(p)
+        with lock:
+            seen_n["n"] += 1
+            n = seen_n["n"]
+        if n % 40 == 0 or not row[3]:
+            print(f"进度 {n}/{len(pool)} {p['code']} {'ok' if row[3] else 'fail'}", file=sys.stderr, flush=True)
+        return row
+    mapped, timed_out = bounded_map(one_counted, pool, timeout=25 * 60, workers=8)
+    rows = []
+    for p, item in zip(pool, mapped):
+        if isinstance(item, tuple):
+            rows.append(item)
+        else:
+            err = "财务请求超时，沿用上次披露" if old.get(p["code"]) else "财务请求超时且无历史"
+            if isinstance(item, Exception):
+                err = str(item)
+            rows.append((p["code"], old.get(p["code"]), err, False))
+    bond, bond_err = None, None
+    try:
+        got = em("RPTA_WEB_TREASURYYIELD", "", cols="SOLAR_DATE,EMM00166466", size=1, sort="SOLAR_DATE")
+        if got:
+            bond = {"date": got[0]["SOLAR_DATE"][:10], "yield": got[0]["EMM00166466"]}
+        else:
+            bond_err = "国债收益率空结果"
+    except Exception as e:
+        bond_err = str(e)
+        print("国债收益率失败", e, file=sys.stderr)
+    now_str = now_bj().strftime("%Y-%m-%d %H:%M")
+    payload, stale = finalize_fin(old_doc, rows, fx, fx_err, bond, bond_err, now_str, timed_out)
+    save("data/fin.json", payload)
+    print("ok", len(rows), "failed", payload["failed"], "stale", stale, "updated_at", payload["updated_at"])
+    if stale:
+        print(payload["fin_stale_reason"], file=sys.stderr)
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

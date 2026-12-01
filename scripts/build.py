@@ -3,7 +3,6 @@
 
 20日均成交额缺失只记「数据缺失」，不写入流动性否决。行情日期落后于最近A股交易日时 data_stale=true。"""
 import math, statistics as st
-from concurrent.futures import ThreadPoolExecutor
 from common import *
 
 EM_KLINE = ("https://push2his.eastmoney.com", "https://33.push2his.eastmoney.com")
@@ -53,7 +52,8 @@ def quotes(syms):
             price = num(p[3]) if len(p) > 3 else None
             if not price or price <= 0: continue
             out[k[2:]] = {"name": p[1], "price": price, "time": p[30] if len(p) > 30 else "",
-                          "mcap": num(p[45]) if len(p) > 45 and p[45] else None}
+                          "mcap": num(p[45]) if len(p) > 45 and p[45] else None,
+                          "prev_close": num(p[4]) if len(p) > 4 else None}
     miss = [s for s in syms if s not in out]
     fb = []
     if miss:
@@ -93,7 +93,7 @@ def em_quotes(syms):
     return out
 
 def tencent_kline(sym):
-    d = json.loads(get(f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,260,qfq", tries=6))["data"][sym]
+    d = json.loads(get(f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,260,qfq", tries=2))["data"][sym]
     k = d.get("qfqday") or d.get("day") or []
     out = []
     for x in k:
@@ -237,7 +237,12 @@ def record_rebalance(date, prev_codes, prev_items, items, changes):
     events.sort(key=lambda e: e.get("date") or "")
     save("data/history.json", {"updated_at": now_bj().strftime("%Y-%m-%d %H:%M"), "events": events})
 
-def mark_stale_reuse(ashare_day, reason):
+def fin_status_fields(fin):
+    fin = fin or {}
+    return {"fin_updated_at": fin.get("updated_at"), "fin_stale": bool(fin.get("fin_stale")),
+            "fin_stale_reason": fin.get("fin_stale_reason") or "", "fin_refresh_attempt_at": fin.get("refresh_attempt_at")}
+
+def mark_stale_reuse(ashare_day, reason, fin=None):
     """主源和备用都拿不到行情时，保留上次真实结果并打上过期标记，不编造报价。"""
     prev = load("data/latest.json") or {}
     stale, why = stale_flag(prev.get("data_date"), ashare_day, refresh_failed=True)
@@ -247,11 +252,168 @@ def mark_stale_reuse(ashare_day, reason):
     prev["data_stale_reason"] = why or reason
     prev["ashare_trade_date"] = ashare_day
     prev["updated_at"] = now_bj().strftime("%Y-%m-%d %H:%M")
+    prev.update(fin_status_fields(fin if fin is not None else load("data/fin.json")))
     src = prev.get("sources") or {}
     src.update(refresh="failed", note=reason)
     prev["sources"] = src
     save("data/latest.json", prev)
     print("沿用上次结果", "stale", stale, why or reason)
+
+def _shares_match(shares, price, mcap):
+    if not shares or not price or not mcap:
+        return False
+    est = shares * price / 1e8
+    return abs(est - mcap) / mcap < 0.01
+
+def closed_session_quote(live, bars, now, shares=None):
+    """行情主源在收盘前给出的是盘中价。15:05 前改用昨收和上一根已完成日K，避免把盘中价写成收盘。
+    日度任务在 16:40 运行，直接采用当时的主源报价。不改准入结论。"""
+    price = live.get("price")
+    mcap = live.get("mcap")
+    asof = parse_day(live.get("time"))
+    prev = live.get("prev_close")
+    before_close = asof and asof == now.date().isoformat() and (now.hour, now.minute) < (15, 5)
+    if before_close and prev and prev > 0:
+        done = [b for b in (bars or []) if b and b[0] < asof]
+        if done:
+            day = done[-1][0]
+            if _shares_match(shares, price, mcap):
+                mcap_yi = round(prev * shares / 1e8, 2)
+            elif mcap and price:
+                mcap_yi = round(mcap * prev / price, 2)
+            else:
+                mcap_yi = None
+            return {"price": prev, "mcap_cny_yi": mcap_yi, "asof": day,
+                    "quote_time": live.get("time") or "", "session": "prev_close"}
+    return {"price": price, "mcap_cny_yi": None if mcap is None else round(mcap, 2),
+            "asof": asof, "quote_time": live.get("time") or "", "session": "close" if not before_close else "intraday"}
+
+def apply_watch_quotes(doc, by_code, fetched_at):
+    """只改报价字段，以及门控里那个随市值报价变化的数字。结论、股息是否通过、是否入五绝都不动。"""
+    import copy
+    doc = copy.deepcopy(doc or {})
+    for bucket in ("items", "transferred"):
+        for it in doc.get(bucket) or []:
+            code = str(it.get("code") or "")
+            if code not in by_code:
+                continue
+            incoming = by_code[code] or {}
+            old_q = dict(it.get("quote") or {})
+            if not incoming.get("price"):
+                err = incoming.get("error") or "行情主源与备用源均失败"
+                if "沿用上次报价" not in err:
+                    err += "，沿用上次报价"
+                old_q["refresh_error"] = err
+                it["quote"] = old_q
+                continue
+            shares = incoming.get("shares")
+            if shares is None:
+                shares = old_q.get("shares")
+            quote = {
+                "price": incoming["price"],
+                "mcap_cny_yi": incoming.get("mcap_cny_yi"),
+                "pe_ttm": incoming.get("pe_ttm"),
+                "pe_ttm_field_f115": incoming.get("pe_ttm_field_f115"),
+                "pb_mrq": incoming.get("pb_mrq"),
+                "shares": shares,
+                "asof": incoming.get("asof"),
+                "quote_time": incoming.get("quote_time") or "",
+                "fetched_at": fetched_at,
+                "sources": list(incoming.get("sources") or []),
+                "note": incoming.get("note") or "",
+            }
+            if incoming.get("shares") is None and old_q.get("shares") is not None:
+                quote["shares_note"] = "总股本本次未重取，沿用上次已标注股数"
+            it["quote"] = quote
+            mc = (it.get("gates") or {}).get("mcap_ceiling")
+            if isinstance(mc, dict) and incoming.get("mcap_cny_yi") is not None:
+                mc["value_yi"] = incoming["mcap_cny_yi"]
+    doc["quote_updated_at"] = fetched_at
+    return doc
+
+def refresh_research_watch(doc=None, now=None, quotes_fn=None, bars_fn=None, val_fn=None, save_doc=None):
+    """刷新观察名单（含已转入档案）的价、市值、PE/PB、asof、fetched_at、来源。失败则留上次报价并写明原因。"""
+    loaded = doc is None
+    if doc is None:
+        doc = load("data/research_watch.json") or {}
+    now = now or now_bj()
+    fetched_at = now.strftime("%Y-%m-%d %H:%M")
+    targets = []
+    for bucket in ("items", "transferred"):
+        for it in doc.get(bucket) or []:
+            if it.get("code") and it.get("mkt"):
+                targets.append(it)
+    by = {}
+    if targets:
+        syms = []
+        seen = set()
+        for it in targets:
+            s = it["mkt"] + str(it["code"])
+            if s not in seen:
+                syms.append(s); seen.add(s)
+        try:
+            Q, q_fb = (quotes_fn or quotes)(syms)
+        except Exception as e:
+            print("观察名单行情失败", e, file=sys.stderr)
+            Q, q_fb = {}, []
+        q_fb = set(q_fb or [])
+        for it in targets:
+            code = str(it["code"])
+            sym = it["mkt"] + code
+            live = Q.get(sym)
+            if not live or not live.get("price"):
+                by[code] = {"error": "行情主源与备用源均失败，沿用上次报价"}
+                continue
+            shares = (it.get("quote") or {}).get("shares")
+            bars = []
+            asof_live = parse_day(live.get("time"))
+            before_close = asof_live == now.date().isoformat() and (now.hour, now.minute) < (15, 5)
+            if before_close:
+                try:
+                    bars = (bars_fn or tencent_kline)(sym)
+                except Exception as e:
+                    print("观察名单日K失败", code, e, file=sys.stderr)
+                    bars = []
+            snap = closed_session_quote(live, bars, now, shares)
+            pe = pb = f115 = None
+            val_asof = None
+            val_err = None
+            if it["mkt"] != "hk":
+                try:
+                    v = (val_fn or em_val)(code)
+                    if v:
+                        pe, pb = v.get("PE_TTM"), v.get("PB_MRQ")
+                        f115 = v.get("f115")
+                        val_asof = (v.get("TRADE_DATE") or "")[:10] or None
+                except Exception as e:
+                    val_err = str(e)
+                    print("观察名单估值失败", code, e, file=sys.stderr)
+            src = "东方财富 push2" if sym in q_fb else "腾讯行情 qt.gtimg.cn"
+            session_cn = {"prev_close": "最近收盘", "close": "收盘", "intraday": "盘中"}.get(snap["session"], snap["session"])
+            sources = [f"{src}：价{snap['price']}，总市值{snap['mcap_cny_yi']}亿元，行情时间{snap['quote_time']}，{session_cn}"]
+            if val_asof:
+                sources.append(f"东方财富 RPT_VALUEANALYSIS_DET：PE_TTM={pe}，PB_MRQ={pb}，交易日{val_asof}")
+            elif val_err:
+                sources.append("PE/PB 本次未取到，不沿用旧估值冒充新日期：" + val_err)
+            else:
+                sources.append("PE/PB 本次未取到，不沿用旧估值冒充新日期")
+            note = "日度任务收盘后刷新。15:05 前若读到当日盘中价，改记最近一个已完成交易日的收盘，不把盘中价写成收盘。"
+            if snap["session"] == "prev_close":
+                note = f"取数时尚未收盘，报价为最近收盘（{snap['asof']}），不是盘中实时。"
+            elif snap["session"] == "intraday":
+                note = "未能还原最近收盘，下面是盘中报价，quote_time 为取数时间，不是收盘。"
+            by[code] = {
+                "price": snap["price"], "mcap_cny_yi": snap["mcap_cny_yi"],
+                "pe_ttm": None if pe is None else round(float(pe), 2),
+                "pe_ttm_field_f115": None if f115 is None else round(float(f115), 2),
+                "pb_mrq": None if pb is None else round(float(pb), 2),
+                "asof": snap["asof"], "quote_time": snap["quote_time"],
+                "sources": sources, "note": note,
+            }
+    new_doc = apply_watch_quotes(doc, by, fetched_at)
+    if loaded or save_doc:
+        save("data/research_watch.json", new_doc)
+    return new_doc
 
 def main():
     cfg, fin = load("config.json"), load("data/fin.json")
@@ -289,11 +451,33 @@ def main():
     Q, q_fb = quotes([sym(p) for p in pool])
     ashare_day, ashare_src = latest_ashare_day()
     if not Q:
-        mark_stale_reuse(ashare_day, "行情主源与备用源均失败，沿用上次结果")
+        mark_stale_reuse(ashare_day, "行情主源与备用源均失败，沿用上次结果", fin)
+        refresh_research_watch()
         return
-    with ThreadPoolExecutor(3) as ex:
-        kl = list(ex.map(lambda p: (p["code"],) + kline(sym(p)), pool))
-        V = dict(zip([p["code"] for p in pool if p["mkt"] != "hk"], ex.map(lambda p: em_val(p["code"]), [p for p in pool if p["mkt"] != "hk"])))
+    def _k(p):
+        return (p["code"],) + kline(sym(p))
+    mapped, k_to = bounded_map(_k, pool, timeout=20 * 60, workers=3)
+    kl = []
+    for p, item in zip(pool, mapped):
+        if isinstance(item, tuple):
+            kl.append(item)
+        else:
+            print("K线超时", p["code"], file=sys.stderr)
+            kl.append((p["code"], [], "timeout"))
+    a_codes = [p for p in pool if p["mkt"] != "hk"]
+    def _v(p):
+        try:
+            return p["code"], em_val(p["code"])
+        except Exception as e:
+            print("估值失败", p["code"], e, file=sys.stderr)
+            return p["code"], None
+    vm, v_to = bounded_map(_v, a_codes, timeout=10 * 60, workers=3)
+    V = {}
+    for p, item in zip(a_codes, vm):
+        if isinstance(item, tuple):
+            V[item[0]] = item[1]
+        else:
+            V[p["code"]] = None
     K = {c: rows for c, rows, _src in kl}
     k_fb = [c for c, _rows, src in kl if src == "eastmoney"]
     M, W = cfg["metrics"], cfg["weights"]
@@ -602,13 +786,15 @@ def main():
     out = {"updated_at": now_bj().strftime("%Y-%m-%d %H:%M"), "data_date": data_date, "data_stale": stale, "data_stale_reason": stale_why, "ashare_trade_date": ashare_day,
            "sources": {"quote_primary": "tencent qt.gtimg.cn", "quote_backup": "eastmoney push2 ulist",
                        "kline_primary": "tencent web.ifzq.gtimg.cn qfqday", "kline_backup": "eastmoney push2his daily amount",
-                       "quote_fallback": q_fb, "kline_fallback": k_fb, "ashare_day_source": ashare_src},
-           "fin_updated_at": fin["updated_at"],
+                       "quote_fallback": q_fb, "kline_fallback": k_fb, "ashare_day_source": ashare_src,
+                       "kline_timeout": bool(k_to), "val_timeout": bool(v_to)},
+           **fin_status_fields(fin),
            "cn10y": bond, "fx": fx, "config": {k2: cfg[k2] for k2 in ("weights", "tiers", "valuation_tier", "screen", "metrics", "portfolio", "tie_break_max", "dividend_cut", "liquidity_gate", "fin_track", "growth", "hk_val_history", "type_override", "rebalance", "manual_pool")}, "screen_stats": cand["stats"], "screen_updated_at": cand["updated_at"],
            "dims": DIMS, "pool_candidates": len(pool), "bank_dropped": dropped, "ah_dropped": ah_dropped if select else load("data/latest.json", {}).get("ah_dropped", []), "fin_dropped": fin_dropped if select else load("data/latest.json", {}).get("fin_dropped", []), "fin_failed": fin.get("failed", []),
            "missing_kline": [p["code"] for p in pool if not K.get(p["code"])], "missing_quotes": [p["code"] for p in pool if sym(p) not in Q],
            "portfolio": {"name": pc["name"], "items": port, "candidate_items": cand_port, "official": {k_: OF.get(k_) for k_ in ("rebalance_date", "next_rebalance", "freq", "buffer", "changes", "prev_rebalance_date")}, "industry": inds, "industry_skipped": ind_skipped, "blocked": blocked}, "rows": rows}
     save("data/latest.json", out)
+    refresh_research_watch()
     print("rows", len(rows), "dropped banks", dropped, "due", due, "stale", stale, "ashare", ashare_day, "k_fb", len(k_fb), "q_fb", len(q_fb))
     for r in rows[:10]: print(r["rank"], r["name"], r["total"], r["level"], r["vtier"])
     for p_ in port: print("五绝", p_["name"], p_["weight"], p_["total"])

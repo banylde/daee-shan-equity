@@ -1,17 +1,106 @@
-import json, os, sys, time, datetime as dt, urllib.request, urllib.parse
+import json, os, sys, time, datetime as dt, urllib.request, urllib.parse, urllib.error
+import socket, threading, contextvars, queue
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UA = {"User-Agent": "Mozilla/5.0", "Referer": "https://data.eastmoney.com/"}
 BJ = dt.timezone(dt.timedelta(hours=8))
 EM = "https://datacenter.eastmoney.com/securities/api/data/v1/get"
+# 单次请求的墙钟上限。urlopen 的 timeout 会被慢速滴流重置，所以另外用线程 join 封死总时长。
+HTTP_TIMEOUT = 20
+# 调用方即使传入 tries=6 也不能超过这一次。HTTP 501 等确定性错误一次就停。
+HTTP_MAX_TRIES = 3
+http_deadline = contextvars.ContextVar("http_deadline", default=None)
 
-def get(url, enc="utf-8", tries=3):
-    for i in range(tries):
+def _retryable(exc):
+    """限次重试只留给超时、断连和 5xx。501 与其他 4xx 重试也不会好，直接换备用源。"""
+    if isinstance(exc, urllib.error.HTTPError):
+        code = int(exc.code or 0)
+        if code in (408, 429):
+            return True
+        if 500 <= code <= 599 and code != 501:
+            return True
+        return False
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, (socket.timeout, ConnectionError)):
+        return True
+    if isinstance(exc, urllib.error.URLError):
+        return True
+    return False
+
+def _once(url, timeout):
+    req = urllib.request.Request(url, headers=UA)
+    box = {}
+    def run():
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=20) as r:
-                return r.read().decode(enc, "ignore")
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                box["v"] = r.read()
         except Exception as e:
-            err = e; time.sleep(1 + i)
+            box["e"] = e
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    grace = min(1.0, max(0.2, float(timeout)))
+    th.join(float(timeout) + grace)
+    if th.is_alive():
+        raise TimeoutError(f"超过{timeout}s未完成: {url}")
+    if "e" in box:
+        raise box["e"]
+    if "v" not in box:
+        raise TimeoutError(f"空响应: {url}")
+    return box["v"]
+
+def get(url, enc="utf-8", tries=3, timeout=None):
+    tries = max(1, min(int(tries), HTTP_MAX_TRIES))
+    timeout = HTTP_TIMEOUT if timeout is None else float(timeout)
+    dl = http_deadline.get()
+    err = None
+    for i in range(tries):
+        remain = None if dl is None else dl - time.monotonic()
+        if remain is not None and remain <= 0:
+            raise TimeoutError("单次抓取已超过时限") from err
+        this = timeout if remain is None else min(timeout, max(1.0, remain))
+        try:
+            return _once(url, this).decode(enc, "ignore")
+        except Exception as e:
+            err = e
+            if (not _retryable(e)) or i + 1 >= tries:
+                break
+            time.sleep(min(0.5 * (i + 1), 1.5))
     raise err
+
+def bounded_map(fn, items, timeout, workers=8):
+    """在 timeout 秒内收集 fn(item)。到点就返回，未完成的位置是 None。
+    工作线程从创建起就是 daemon：单请求还有自己的硬超时，进程不必等它们把作业拖满墙钟。"""
+    items = list(items)
+    if not items:
+        return [], False
+    work = queue.Queue()
+    for i, it in enumerate(items):
+        work.put((i, it))
+    slots = [None] * len(items)
+    def worker():
+        while True:
+            try:
+                i, it = work.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                val = fn(it)
+            except Exception as e:
+                val = e
+            slots[i] = (True, val)
+    threads = []
+    for _ in range(min(workers, len(items))):
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+        threads.append(t)
+    deadline = time.monotonic() + float(timeout)
+    for t in threads:
+        remain = deadline - time.monotonic()
+        if remain <= 0:
+            break
+        t.join(remain)
+    timed = any(t.is_alive() for t in threads)
+    return [None if slot is None else slot[1] for slot in slots], timed
 
 def em(report, filt, cols="ALL", size=50, sort=None, order=-1):
     q = {"reportName": report, "columns": cols, "filter": filt, "pageSize": size, "pageNumber": 1}
