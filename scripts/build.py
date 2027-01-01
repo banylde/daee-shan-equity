@@ -771,13 +771,16 @@ def main():
                 if done: break
             if not done: break
         kept.sort(key=lambda r: -sel(r))
-        nxt = dd + dt.timedelta(days=(4 - dd.weekday()) % 7 or 7)
+        nxt = next_weekly_rebalance(dd)
         items = mkport(kept)
         OF = {"rebalance_date": data_date, "next_rebalance": nxt.isoformat(), "freq": rb["freq"], "buffer": buf, "codes": [r["code"] for r in kept],
               "prev_codes": inc_codes, "prev_rebalance_date": OF.get("prev_rebalance_date") if redo else last_rb, "changes": changes,
               "items": items, "computed_at": now_bj().strftime("%Y-%m-%d %H:%M")}
         save("data/official.json", OF)
         record_rebalance(data_date, inc_codes, prev_items, items, changes)
+    elif align_next_rebalance(OF):
+        # 非调仓日也校正已写入的下次换仓日，避免页面继续显示休市日
+        save("data/official.json", OF)
     port = OF.get("items", [])
     cand_port = mkport(picks)
     inds = {}

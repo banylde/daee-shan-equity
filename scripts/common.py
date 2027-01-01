@@ -111,6 +111,68 @@ def em(report, filt, cols="ALL", size=50, sort=None, order=-1):
 def now_bj():
     return dt.datetime.now(BJ)
 
+# 沪深A股休市日（不含周末；周末一律休市）。日期来自上交所年度休市安排：
+# 2026：上证公告〔2025〕45号；2027：上证函〔2026〕4229号。深交所同期安排一致。
+# 调休上班的周末仍休市，不把周末改成交易日。
+ASHARE_CLOSED = frozenset({
+    # 2026 元旦、春节、清明、劳动节、端午、中秋、国庆的工作日休市
+    "2026-01-01", "2026-01-02",
+    "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19", "2026-02-20", "2026-02-23",
+    "2026-04-06",
+    "2026-05-01", "2026-05-04", "2026-05-05",
+    "2026-06-19",
+    "2026-09-25",
+    "2026-10-01", "2026-10-02", "2026-10-05", "2026-10-06", "2026-10-07",
+    # 2027 元旦、春节、清明、劳动节、端午、中秋、国庆的工作日休市
+    "2027-01-01",
+    "2027-02-05", "2027-02-08", "2027-02-09", "2027-02-10", "2027-02-11", "2027-02-12",
+    "2027-04-05",
+    "2027-05-03", "2027-05-04", "2027-05-05",
+    "2027-06-09",
+    "2027-09-15",
+    "2027-10-01", "2027-10-04", "2027-10-05", "2027-10-06", "2027-10-07",
+})
+
+def as_date(d):
+    if isinstance(d, dt.datetime):
+        return d.date()
+    if isinstance(d, dt.date):
+        return d
+    return dt.date.fromisoformat(str(d)[:10])
+
+def is_ashare_trading_day(d):
+    """A股交易日：周一至周五，且不在已公布的法定休市日。"""
+    day = as_date(d)
+    return day.weekday() < 5 and day.isoformat() not in ASHARE_CLOSED
+
+def roll_to_ashare_trading_day(d):
+    """若日期落在周末或法定休市日，顺延至下一个A股交易日。"""
+    day = as_date(d)
+    for _ in range(40):
+        if is_ashare_trading_day(day):
+            return day
+        day += dt.timedelta(days=1)
+    raise RuntimeError(f"找不到下一个A股交易日: {d}")
+
+def next_weekly_rebalance(rebalance_date):
+    """下次换仓日：调仓日后的下一个周五；若该日休市则顺延至下一个交易日。"""
+    day = as_date(rebalance_date)
+    nxt = day + dt.timedelta(days=(4 - day.weekday()) % 7 or 7)
+    return roll_to_ashare_trading_day(nxt)
+
+def align_next_rebalance(official):
+    """已写入的 next_rebalance 若落在休市日，只改正日期，不改名单。返回是否改过。"""
+    if not official:
+        return False
+    raw = official.get("next_rebalance")
+    if not raw:
+        return False
+    rolled = roll_to_ashare_trading_day(raw).isoformat()
+    if rolled == raw:
+        return False
+    official["next_rebalance"] = rolled
+    return True
+
 def load(p, default=None):
     p = os.path.join(ROOT, p)
     return json.load(open(p, encoding="utf-8")) if os.path.exists(p) else default
